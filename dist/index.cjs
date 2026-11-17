@@ -75,6 +75,39 @@ function refusalFrom(status, body) {
   const why = typeof code === "string" ? code : typeof reason === "string" ? reason : null;
   return new ApiRefusal(text, status, why);
 }
+var RELATED_WRITES = {
+  "/api/teams": ["/api/league"],
+  "/api/league": ["/api/teams"],
+  "/api/sports-orgs": ["/api/users"],
+  // A rainout or reroute rewrites the game itself, which is read under /api/league (LK-1).
+  "/api/weather-ops": ["/api/league"],
+  // Accepting a co-parent invite moves the account to another family: its profile, SSO
+  // profile and the family's school enrollments and invoices all change (SSO-2).
+  "/api/family": ["/api/users", "/api/sso", "/api/education"]
+};
+function tokenIdentity(token) {
+  if (!token) return "anon";
+  try {
+    const part = token.split(".")[1];
+    if (part) {
+      const b64 = part.replace(/-/g, "+").replace(/_/g, "/");
+      const claims = JSON.parse(atob(b64 + "=".repeat((4 - b64.length % 4) % 4)));
+      const uid = claims.user_id ?? claims.sub;
+      if (typeof uid === "string" && uid) return `u:${uid}`;
+    }
+  } catch {
+  }
+  return `t:${token}`;
+}
+function headerSignature(headers) {
+  if (!headers) return "";
+  const pairs = [];
+  new Headers(headers).forEach((value, name) => {
+    if (name !== "content-type") pairs.push([name, value]);
+  });
+  pairs.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  return JSON.stringify(pairs);
+}
 function createApiClient(config) {
   const { apiBase, orgId, getToken } = config;
   const CACHE_TTL = config.cacheTtlMs ?? 5 * 60 * 1e3;
@@ -83,12 +116,10 @@ function createApiClient(config) {
   const recentMutations = /* @__PURE__ */ new Map();
   let impersonateEmail = null;
   let signInLost = false;
-  function cacheKeyPath(key) {
-    const first = key.indexOf("|");
-    const second = key.indexOf("|", first + 1);
-    const third = key.indexOf("|", second + 1);
-    return key.slice(second + 1, third === -1 ? void 0 : third);
-  }
+  let cachedIdentity = null;
+  let evictionSeq = 0;
+  let evictedAllSeq = 0;
+  const evictedPathSeq = /* @__PURE__ */ new Map();
   function mutatedCollectionPaths(path) {
     const query = path.indexOf("?");
     const clean = query === -1 ? path : path.slice(0, query);
@@ -102,13 +133,16 @@ function createApiClient(config) {
     return paths.length > 0 ? paths : [clean];
   }
   function clearCache(path) {
+    evictionSeq++;
     if (path) {
-      for (const key of cache.keys()) {
-        if (cacheKeyPath(key).startsWith(path)) cache.delete(key);
+      for (const [key, entry] of cache) {
+        if (entry.path.startsWith(path)) cache.delete(key);
       }
       recentMutations.set(path, Date.now());
+      evictedPathSeq.set(path, evictionSeq);
     } else {
       cache.clear();
+      evictedAllSeq = evictionSeq;
     }
   }
   function setImpersonationEmail(email) {
@@ -119,8 +153,13 @@ function createApiClient(config) {
   }
   async function apiFetch(path, options) {
     const isGet = !options?.method || options.method === "GET";
+    const startedAtSeq = evictionSeq;
     let token = await getToken();
-    const cacheKeyFor = (bearer) => `${impersonateEmail || ""}|${bearer ? "auth" : "anon"}|${path}|${JSON.stringify(options?.body || "")}`;
+    const identity = tokenIdentity(token);
+    if (cachedIdentity !== null && cachedIdentity !== identity) cache.clear();
+    cachedIdentity = identity;
+    const headerSig = headerSignature(options?.headers);
+    const cacheKeyFor = (bearer) => JSON.stringify([impersonateEmail || "", tokenIdentity(bearer), headerSig, path, options?.body || ""]);
     if (isGet) {
       const isBypassActive = [...recentMutations.entries()].some(
         ([prefix, ts]) => path.startsWith(prefix) && Date.now() - ts < MUTATION_BYPASS_WINDOW
@@ -181,9 +220,15 @@ function createApiClient(config) {
     if (res.status === 204) return {};
     const data = await res.json();
     if (isGet) {
-      cache.set(cacheKeyFor(token), { data, ts: Date.now() });
+      const evictedSince = evictedAllSeq > startedAtSeq || [...evictedPathSeq].some(([prefix, seq]) => seq > startedAtSeq && path.startsWith(prefix));
+      if (!evictedSince) cache.set(cacheKeyFor(token), { data, ts: Date.now(), path });
     } else {
-      for (const basePath of mutatedCollectionPaths(path)) clearCache(basePath);
+      const toClear = /* @__PURE__ */ new Set();
+      for (const basePath of mutatedCollectionPaths(path)) {
+        toClear.add(basePath);
+        for (const related of RELATED_WRITES[basePath] ?? []) toClear.add(related);
+      }
+      for (const basePath of toClear) clearCache(basePath);
     }
     return data;
   }

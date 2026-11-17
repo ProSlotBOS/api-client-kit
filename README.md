@@ -87,6 +87,14 @@ and opens `mutationBypassWindowMs` where matching GETs skip the cache
 outright, so the very next read after a mutation is always fresh even
 before the cleared entry would have been refetched anyway.
 
+A write also clears collections that read the same data: `/api/teams`
+and `/api/league` clear each other, and `/api/sports-orgs` clears
+`/api/users`. A GET that was in flight when a write cleared its path does
+not cache its (older) answer. The cache key carries the signed-in user,
+the impersonated email and any headers the caller passes (a view-as
+session header, for example), and the cache is emptied when the signed-in
+user changes.
+
 ## Refusals are shown, not reported
 
 When the API says no for a reason only the person can fix ("Every division

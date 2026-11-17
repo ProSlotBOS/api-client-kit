@@ -13,7 +13,8 @@
  * `${impersonateEmail || ''}|${path}|${body}`, which never starts with the
  * bare path even when impersonateEmail is ''. A mutation's cache-clear
  * silently no-op'd, so newly created records didn't appear until a hard
- * refresh reset the in-memory cache. See cacheKeyPath() below for the fix.
+ * refresh reset the in-memory cache. Each entry now remembers its own path
+ * (CacheEntry.path), so eviction never has to parse a key.
  */
 /** What apiFetch asks getToken for. */
 interface TokenRequest {
@@ -75,9 +76,11 @@ declare function firebaseTokenGetter(currentUser: () => IdTokenSource | null | u
 interface ApiClient {
     /**
      * Cached, org-scoped fetch. GETs are cached by (impersonated identity,
-     * path, body); any other method clears the cache for its path's base
-     * (e.g. POST /api/teams clears everything under /api/teams) and opens a
-     * short window where matching GETs bypass the cache entirely.
+     * signed-in user, caller headers, path, body); any other method clears the
+     * cache for its path's base and for the collections that read the same data
+     * (e.g. PUT /api/teams/t1 clears /api/teams and /api/league) and opens a
+     * short window where matching GETs bypass the cache entirely. A GET that was
+     * in flight during such a write does not cache its answer.
      */
     apiFetch<T = any>(path: string, options?: RequestInit): Promise<T>;
     /** Clear cached entries whose path starts with `path`, or everything if omitted. */

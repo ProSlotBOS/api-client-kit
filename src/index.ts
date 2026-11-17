@@ -13,7 +13,8 @@
  * `${impersonateEmail || ''}|${path}|${body}`, which never starts with the
  * bare path even when impersonateEmail is ''. A mutation's cache-clear
  * silently no-op'd, so newly created records didn't appear until a hard
- * refresh reset the in-memory cache. See cacheKeyPath() below for the fix.
+ * refresh reset the in-memory cache. Each entry now remembers its own path
+ * (CacheEntry.path), so eviction never has to parse a key.
  */
 
 /** What apiFetch asks getToken for. */
@@ -98,9 +99,11 @@ export function firebaseTokenGetter(
 export interface ApiClient {
   /**
    * Cached, org-scoped fetch. GETs are cached by (impersonated identity,
-   * path, body); any other method clears the cache for its path's base
-   * (e.g. POST /api/teams clears everything under /api/teams) and opens a
-   * short window where matching GETs bypass the cache entirely.
+   * signed-in user, caller headers, path, body); any other method clears the
+   * cache for its path's base and for the collections that read the same data
+   * (e.g. PUT /api/teams/t1 clears /api/teams and /api/league) and opens a
+   * short window where matching GETs bypass the cache entirely. A GET that was
+   * in flight during such a write does not cache its answer.
    */
   apiFetch<T = any>(path: string, options?: RequestInit): Promise<T>;
   /** Clear cached entries whose path starts with `path`, or everything if omitted. */
@@ -201,6 +204,61 @@ function refusalFrom(status: number, body: unknown): ApiRefusal | null {
 interface CacheEntry {
   data: unknown;
   ts: number;
+  /** The path the entry was fetched from, so eviction never parses the key. */
+  path: string;
+}
+
+/**
+ * Collections that read each other's data. A write to the key also evicts
+ * every cached read under the listed prefixes (one hop, never transitive), or a
+ * screen that refetches right after the write is answered from the stale cache.
+ * 2026-11-16 (AC-1, AC-2, AC-3).
+ *
+ *   /api/teams        -> a team edit changes league games, standings, registrations
+ *   /api/league       -> a roster lock or tournament write changes team documents
+ *   /api/sports-orgs  -> member and team links change the org's user list
+ */
+const RELATED_WRITES: Record<string, string[]> = {
+  '/api/teams': ['/api/league'],
+  '/api/league': ['/api/teams'],
+  '/api/sports-orgs': ['/api/users'],
+  // A rainout or reroute rewrites the game itself, which is read under /api/league (LK-1).
+  '/api/weather-ops': ['/api/league'],
+  // Accepting a co-parent invite moves the account to another family: its profile, SSO
+  // profile and the family's school enrollments and invoices all change (SSO-2).
+  '/api/family': ['/api/users', '/api/sso', '/api/education'],
+};
+
+/**
+ * Who a bearer token belongs to: the JWT's user id when it has one (so an
+ * hourly token refresh keeps the user's cache), otherwise the token itself.
+ * Only compared in memory, never logged or sent anywhere.
+ */
+function tokenIdentity(token: string | null): string {
+  if (!token) return 'anon';
+  try {
+    const part = token.split('.')[1];
+    if (part) {
+      const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+      const claims = JSON.parse(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4))) as { user_id?: unknown; sub?: unknown };
+      const uid = claims.user_id ?? claims.sub;
+      if (typeof uid === 'string' && uid) return `u:${uid}`;
+    }
+  } catch {
+    // not a JWT: fall through to the token itself
+  }
+  return `t:${token}`;
+}
+
+/** Caller-supplied headers that can change the answer (a view-as session, say), in a stable order. */
+function headerSignature(headers: HeadersInit | undefined): string {
+  if (!headers) return '';
+  const pairs: [string, string][] = [];
+  new Headers(headers).forEach((value, name) => {
+    if (name !== 'content-type') pairs.push([name, value]);
+  });
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return JSON.stringify(pairs);
 }
 
 export function createApiClient(config: ApiClientConfig): ApiClient {
@@ -212,21 +270,14 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
   const recentMutations = new Map<string, number>();
   let impersonateEmail: string | null = null;
   let signInLost = false;
-
-  /**
-   * The `path` segment of a cache key. Keys are built as
-   * `${impersonateEmail}|${authFlag}|${path}|${body}` — two identity
-   * prefixes (impersonation and signed-in-or-not) come before path, so a
-   * key never literally starts with its own path. Matching has to isolate
-   * this segment rather than using key.startsWith(path) — that always
-   * returned false and was the whole original bug.
-   */
-  function cacheKeyPath(key: string): string {
-    const first = key.indexOf('|');
-    const second = key.indexOf('|', first + 1);
-    const third = key.indexOf('|', second + 1);
-    return key.slice(second + 1, third === -1 ? undefined : third);
-  }
+  // Which signed-in identity the cache currently holds answers for.
+  let cachedIdentity: string | null = null;
+  // Eviction counter. A GET remembers the value when it starts and does not
+  // cache its answer if an eviction covering its path happened meanwhile, or the
+  // pre-write body would be cached after the write cleared the cache (AC-5).
+  let evictionSeq = 0;
+  let evictedAllSeq = 0;
+  const evictedPathSeq = new Map<string, number>();
 
   /**
    * Every collection path a mutation touches, outermost first.
@@ -253,13 +304,16 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
   }
 
   function clearCache(path?: string): void {
+    evictionSeq++;
     if (path) {
-      for (const key of cache.keys()) {
-        if (cacheKeyPath(key).startsWith(path)) cache.delete(key);
+      for (const [key, entry] of cache) {
+        if (entry.path.startsWith(path)) cache.delete(key);
       }
       recentMutations.set(path, Date.now());
+      evictedPathSeq.set(path, evictionSeq);
     } else {
       cache.clear();
+      evictedAllSeq = evictionSeq;
     }
   }
 
@@ -279,9 +333,18 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
     // a response fetched while signed out must never be handed back after
     // the same tab signs in (or vice versa), so "is there a token" is part
     // of the cache key.
+    const startedAtSeq = evictionSeq;
     let token = await getToken();
+
+    // A different signed-in user in the same tab (sign out, sign in as someone
+    // else) starts from an empty cache; the key carries identity as well (AC-4).
+    const identity = tokenIdentity(token);
+    if (cachedIdentity !== null && cachedIdentity !== identity) cache.clear();
+    cachedIdentity = identity;
+
+    const headerSig = headerSignature(options?.headers);
     const cacheKeyFor = (bearer: string | null) =>
-      `${impersonateEmail || ''}|${bearer ? 'auth' : 'anon'}|${path}|${JSON.stringify(options?.body || '')}`;
+      JSON.stringify([impersonateEmail || '', tokenIdentity(bearer), headerSig, path, options?.body || '']);
 
     if (isGet) {
       const isBypassActive = [...recentMutations.entries()].some(
@@ -365,7 +428,11 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
     if (isGet) {
       // Keyed by the token this answer was fetched with, which a retry may
       // have changed: a signed-in answer must never land under the signed-out key.
-      cache.set(cacheKeyFor(token), { data, ts: Date.now() });
+      // Skipped when a write evicted this path while the request was in flight.
+      const evictedSince =
+        evictedAllSeq > startedAtSeq ||
+        [...evictedPathSeq].some(([prefix, seq]) => seq > startedAtSeq && path.startsWith(prefix));
+      if (!evictedSince) cache.set(cacheKeyFor(token), { data, ts: Date.now(), path });
     } else {
       // A mutation invalidates every collection its path names, not just the
       // first one. `/api/sports-orgs/{id}/teams/{id}` writes to the club AND to
@@ -376,7 +443,14 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
       //
       // Path segments alternate collection/id, so the collections are the
       // even-indexed segments after the `/api` prefix.
-      for (const basePath of mutatedCollectionPaths(path)) clearCache(basePath);
+      //
+      // Related collections (RELATED_WRITES) are evicted too (AC-1..AC-3).
+      const toClear = new Set<string>();
+      for (const basePath of mutatedCollectionPaths(path)) {
+        toClear.add(basePath);
+        for (const related of RELATED_WRITES[basePath] ?? []) toClear.add(related);
+      }
+      for (const basePath of toClear) clearCache(basePath);
     }
     return data as T;
   }
