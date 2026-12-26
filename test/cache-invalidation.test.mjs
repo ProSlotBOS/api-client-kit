@@ -138,3 +138,37 @@ test('a query string on the mutation path does not confuse the collection walk',
   responses.set('/api/teams', { teams: ['after'] });
   assert.deepEqual((await client.apiFetch('/api/teams')).teams, ['after']);
 });
+
+for (const [from, to] of [[null, 'coach@example.com'], ['coach@example.com', null]]) {
+  test(`an answer in flight when the view changes from ${from} to ${to} stays with the view that asked`, async () => {
+    const waiting = [];
+    global.fetch = (_url, init) => new Promise((resolve) => {
+      const as = init.headers['X-Impersonate-Email'] ?? null;
+      waiting.push(() => resolve({ ok: true, status: 200, json: async () => ({ as }) }));
+    });
+    let giveToken;
+    let tokenWait = Promise.resolve('token');
+    const client = createApiClient({ apiBase: 'https://api.test', orgId: 'test-org', getToken: () => tokenWait });
+    const settle = () => new Promise((done) => setTimeout(done, 0));
+    client.setImpersonationEmail(from);
+
+    // One request is on the wire when the view changes, one still waits for its token.
+    const sent = client.apiFetch('/api/league/games');
+    await settle();
+    tokenWait = new Promise((resolve) => { giveToken = resolve; });
+    const unsent = client.apiFetch('/api/teams');
+    client.setImpersonationEmail(to);
+    giveToken('token');
+    await settle();
+    waiting.splice(0).forEach((answer) => answer());
+    assert.deepEqual(await sent, { as: from });
+    assert.deepEqual(await unsent, { as: from });
+
+    for (const path of ['/api/league/games', '/api/teams']) {
+      const next = client.apiFetch(path);
+      await settle();
+      waiting.splice(0).forEach((answer) => answer());
+      assert.deepEqual(await next, { as: to }, `${path} is asked again in the new view`);
+    }
+  });
+}

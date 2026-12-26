@@ -153,13 +153,14 @@ function createApiClient(config) {
   }
   async function apiFetch(path, options) {
     const isGet = !options?.method || options.method === "GET";
+    const viewAs = impersonateEmail;
     const startedAtSeq = evictionSeq;
     let token = await getToken();
     const identity = tokenIdentity(token);
     if (cachedIdentity !== null && cachedIdentity !== identity) cache.clear();
     cachedIdentity = identity;
     const headerSig = headerSignature(options?.headers);
-    const cacheKeyFor = (bearer) => JSON.stringify([impersonateEmail || "", tokenIdentity(bearer), headerSig, path, options?.body || ""]);
+    const cacheKeyFor = (bearer) => JSON.stringify([viewAs || "", tokenIdentity(bearer), headerSig, path, options?.body || ""]);
     if (isGet) {
       const isBypassActive = [...recentMutations.entries()].some(
         ([prefix, ts]) => path.startsWith(prefix) && Date.now() - ts < MUTATION_BYPASS_WINDOW
@@ -178,7 +179,7 @@ function createApiClient(config) {
         "Content-Type": "application/json",
         "X-Organization-ID": orgId,
         ...bearer ? { Authorization: `Bearer ${bearer}` } : {},
-        ...impersonateEmail ? { "X-Impersonate-Email": impersonateEmail } : {},
+        ...viewAs ? { "X-Impersonate-Email": viewAs } : {},
         ...options?.headers
       }
     });
