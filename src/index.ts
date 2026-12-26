@@ -328,6 +328,9 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
 
   async function apiFetch<T = any>(path: string, options?: RequestInit): Promise<T> {
     const isGet = !options?.method || options.method === 'GET';
+    // Held for the whole request: the view may change while it waits, and its
+    // answer belongs to the view that asked, not the one on screen when it lands.
+    const viewAs = impersonateEmail;
 
     // Fetched before the cache check, not just before the network call —
     // a response fetched while signed out must never be handed back after
@@ -344,7 +347,7 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
 
     const headerSig = headerSignature(options?.headers);
     const cacheKeyFor = (bearer: string | null) =>
-      JSON.stringify([impersonateEmail || '', tokenIdentity(bearer), headerSig, path, options?.body || '']);
+      JSON.stringify([viewAs || '', tokenIdentity(bearer), headerSig, path, options?.body || '']);
 
     if (isGet) {
       const isBypassActive = [...recentMutations.entries()].some(
@@ -373,7 +376,7 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
         'Content-Type': 'application/json',
         'X-Organization-ID': orgId,
         ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
-        ...(impersonateEmail ? { 'X-Impersonate-Email': impersonateEmail } : {}),
+        ...(viewAs ? { 'X-Impersonate-Email': viewAs } : {}),
         ...options?.headers,
       },
     });
