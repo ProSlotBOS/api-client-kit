@@ -164,3 +164,57 @@ test('a request that went out with no token is dropped once the view it was for 
   await assert.rejects(c.apiFetch('/api/users/me'), /Unauthorized/);
   assert.equal(sent.length, 1);
 });
+
+/** A Firebase sign-in the test can change; `getToken` reads it as a site would. */
+function signIn(user) {
+  const auth = { currentUser: user };
+  return { auth, getToken: firebaseTokenGetter(() => auth.currentUser) };
+}
+const userWith = (uid, getIdToken = async (force) => tokenFor(uid, force ? 'new' : 'old')) => ({ uid, getIdToken });
+const noToken = async () => { throw Object.assign(new Error('offline'), { code: 'auth/network-request-failed' }); };
+
+test('a save sent while one person\'s token would not come is not sent again as the next person', async () => {
+  const { auth, getToken } = signIn(userWith('first', noToken));
+  const sent = [];
+  global.fetch = async (url, init) => { sent.push(init.headers); auth.currentUser = userWith('second'); return respond(401, signedOut); };
+  const c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken });
+  await assert.rejects(c.apiFetch('/api/league/games/g1', { method: 'PUT', body: '{}' }), /Unauthorized/);
+  assert.equal(sent.length, 1);
+});
+
+test('the same person is still sent again once their token comes', async () => {
+  const { auth, getToken } = signIn(userWith('first', noToken));
+  const sent = [];
+  global.fetch = async (url, init) => {
+    sent.push(init.headers);
+    if (sent.length > 1) return respond(200, { ok: true });
+    auth.currentUser = userWith('first');
+    return respond(401, signedOut);
+  };
+  const c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken });
+  assert.deepEqual(await c.apiFetch('/api/league/games/g1', { method: 'PUT', body: '{}' }), { ok: true });
+  assert.equal(sent[1].Authorization, `Bearer ${tokenFor('first', 'new')}`);
+});
+
+test('a request made before the page knew who was signed in is sent again once it does', async () => {
+  const { auth, getToken } = signIn(null);
+  let sent = 0;
+  global.fetch = async () => { sent += 1; if (sent > 1) return respond(200, { ok: true }); auth.currentUser = userWith('first'); return respond(401, signedOut); };
+  const c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken });
+  assert.deepEqual(await c.apiFetch('/api/users/me'), { ok: true });
+});
+
+for (const [what, change] of [
+  ['ended', (c) => c.setImpersonationEmail(null)],
+  ['was left and reopened', (c) => { c.setImpersonationEmail(null); c.setImpersonationEmail('coach@example.com'); }],
+]) {
+  test(`a save is not sent again once the view it was made in ${what}`, async () => {
+    const { getToken } = signIn(userWith('admin'));
+    let sent = 0;
+    const c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken });
+    global.fetch = async () => { sent += 1; change(c); return respond(401, signedOut); };
+    c.setImpersonationEmail('coach@example.com');
+    await assert.rejects(c.apiFetch('/api/league/games/g1', { method: 'PUT', body: '{}' }), /Unauthorized/);
+    assert.equal(sent, 1);
+  });
+}

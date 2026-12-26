@@ -32,7 +32,7 @@ interface ApiClientConfig {
      * request goes once more with the new token. A getter that ignores the
      * argument still works; firebaseTokenGetter honours it.
      */
-    getToken: (request?: TokenRequest) => Promise<string | null>;
+    getToken: TokenGetter;
     /**
      * True while the site shows someone as signed in (for Firebase:
      * `!!auth.currentUser`). It is what tells a sign-in that stopped working
@@ -53,8 +53,19 @@ interface ApiClientConfig {
     /** How long GETs bypass the cache after a matching-prefix mutation. Default 30s. */
     mutationBypassWindowMs?: number;
 }
+/** Fetches the ID token, and may say whose it would be. */
+interface TokenGetter {
+    (request?: TokenRequest): Promise<string | null>;
+    /**
+     * The signed-in account's id, null when nobody is, undefined when unknown.
+     * Known even when a token will not come, so a request sent without one is
+     * still never sent again as the next person to sign in.
+     */
+    accountId?: () => string | null | undefined;
+}
 /** The part of a Firebase user firebaseTokenGetter reads (`auth.currentUser`). */
 interface IdTokenSource {
+    uid?: string;
     getIdToken(forceRefresh?: boolean): Promise<string>;
 }
 /**
@@ -72,7 +83,7 @@ interface IdTokenSource {
  * and when that fails too it logs Firebase's error code (never a token) as a
  * warning, so the next reported error carries the reason in its console log.
  */
-declare function firebaseTokenGetter(currentUser: () => IdTokenSource | null | undefined): (request?: TokenRequest) => Promise<string | null>;
+declare function firebaseTokenGetter(currentUser: () => IdTokenSource | null | undefined): TokenGetter;
 interface ApiClient {
     /**
      * Cached, org-scoped fetch. GETs are cached by (impersonated identity,
@@ -146,4 +157,4 @@ declare function isApiRefusal(err: unknown): err is ApiRefusal;
 declare function logApiFailure(context: string, err: unknown): string | null;
 declare function createApiClient(config: ApiClientConfig): ApiClient;
 
-export { type ApiClient, type ApiClientConfig, ApiRefusal, type IdTokenSource, type TokenRequest, createApiClient, firebaseTokenGetter, isApiRefusal, logApiFailure };
+export { type ApiClient, type ApiClientConfig, ApiRefusal, type IdTokenSource, type TokenGetter, type TokenRequest, createApiClient, firebaseTokenGetter, isApiRefusal, logApiFailure };

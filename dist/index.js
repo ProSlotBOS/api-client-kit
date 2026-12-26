@@ -1,6 +1,6 @@
 // src/index.ts
 function firebaseTokenGetter(currentUser) {
-  return async (request) => {
+  const getToken = async (request) => {
     const user = currentUser();
     if (!user) return null;
     try {
@@ -15,6 +15,11 @@ function firebaseTokenGetter(currentUser) {
       }
     }
   };
+  getToken.accountId = () => {
+    const user = currentUser();
+    return user ? user.uid : null;
+  };
+  return getToken;
 }
 var ApiRefusal = class extends Error {
   constructor(message, status, code = null) {
@@ -59,17 +64,21 @@ var RELATED_WRITES = {
 };
 function tokenIdentity(token) {
   if (!token) return "anon";
+  const uid = tokenAccount(token);
+  return uid ? `u:${uid}` : `t:${token}`;
+}
+function tokenAccount(token) {
   try {
     const part = token.split(".")[1];
     if (part) {
       const b64 = part.replace(/-/g, "+").replace(/_/g, "/");
       const claims = JSON.parse(atob(b64 + "=".repeat((4 - b64.length % 4) % 4)));
       const uid = claims.user_id ?? claims.sub;
-      if (typeof uid === "string" && uid) return `u:${uid}`;
+      if (typeof uid === "string" && uid) return uid;
     }
   } catch {
   }
-  return `t:${token}`;
+  return void 0;
 }
 function headerSignature(headers) {
   if (!headers) return "";
@@ -87,6 +96,7 @@ function createApiClient(config) {
   const cache = /* @__PURE__ */ new Map();
   const recentMutations = /* @__PURE__ */ new Map();
   let impersonateEmail = null;
+  let viewSeq = 0;
   let signInLost = false;
   let cachedIdentity = null;
   let evictionSeq = 0;
@@ -121,11 +131,14 @@ function createApiClient(config) {
     const next = email ? email.toLowerCase() : null;
     if (next === impersonateEmail) return;
     impersonateEmail = next;
+    viewSeq++;
     cache.clear();
   }
   async function apiFetch(path, options) {
     const isGet = !options?.method || options.method === "GET";
     const viewAs = impersonateEmail;
+    const viewSeqAtStart = viewSeq;
+    const accountAtStart = getToken.accountId?.();
     const startedAtSeq = evictionSeq;
     let token = await getToken();
     const identity = tokenIdentity(token);
@@ -158,7 +171,8 @@ function createApiClient(config) {
     let res = await send(token);
     if (res.status === 401) {
       const fresh = await getToken({ forceRefresh: true });
-      const switched = !!fresh && (token ? identity.startsWith("u:") && tokenIdentity(fresh) !== identity : viewAs !== impersonateEmail);
+      const sentAs = token && tokenAccount(token) || accountAtStart;
+      const switched = !!fresh && (viewSeq !== viewSeqAtStart || !!sentAs && tokenAccount(fresh) !== sentAs);
       if (fresh && fresh !== token && !switched) {
         token = fresh;
         res = await send(token);
