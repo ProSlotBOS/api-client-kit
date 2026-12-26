@@ -218,3 +218,29 @@ for (const [what, change] of [
     assert.equal(sent, 1);
   });
 }
+
+test('a change of account while the token renews drops the request, and the new person is not told their sign-in was lost', async () => {
+  for (const renewed of [tokenFor('first', 'new'), null]) {
+    let sent = 0;
+    let lost = 0;
+    global.fetch = async () => { sent += 1; return respond(401, signedOut); };
+    const { auth, getToken } = signIn(userWith('first', async (force) => {
+      if (!force) return tokenFor('first', 'old');
+      auth.currentUser = userWith('second');
+      return renewed ?? noToken();
+    }));
+    const c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken, isSignedIn: () => true, onSignInLost: () => { lost += 1; } });
+    await assert.rejects(c.apiFetch('/api/league/games/g1', { method: 'PUT', body: '{}' }), /Unauthorized/);
+    assert.deepEqual([sent, lost], [1, 0]);
+  }
+});
+
+test('an account id with accented letters is read as written', async () => {
+  const uid = 'jos\u00e9';
+  const token = (part) => ['h', Buffer.from(JSON.stringify({ user_id: uid })).toString('base64url'), part].join('.');
+  const { getToken } = signIn(userWith(uid, async (force) => token(force ? 'new' : 'old')));
+  let sent = 0;
+  global.fetch = async () => { sent += 1; return sent === 1 ? respond(401, signedOut) : respond(200, { ok: true }); };
+  const c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken });
+  assert.deepEqual(await c.apiFetch('/api/users/me'), { ok: true });
+});

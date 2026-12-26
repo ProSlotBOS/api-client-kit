@@ -100,7 +100,8 @@ function tokenAccount(token) {
     const part = token.split(".")[1];
     if (part) {
       const b64 = part.replace(/-/g, "+").replace(/_/g, "/");
-      const claims = JSON.parse(atob(b64 + "=".repeat((4 - b64.length % 4) % 4)));
+      const bytes = Uint8Array.from(atob(b64 + "=".repeat((4 - b64.length % 4) % 4)), (c) => c.charCodeAt(0));
+      const claims = JSON.parse(new TextDecoder().decode(bytes));
       const uid = claims.user_id ?? claims.sub;
       if (typeof uid === "string" && uid) return uid;
     }
@@ -200,7 +201,7 @@ function createApiClient(config) {
     if (res.status === 401) {
       const fresh = await getToken({ forceRefresh: true });
       const sentAs = token && tokenAccount(token) || accountAtStart;
-      const switched = !!fresh && (viewSeq !== viewSeqAtStart || !!sentAs && tokenAccount(fresh) !== sentAs);
+      const switched = viewSeq !== viewSeqAtStart || !!accountAtStart && getToken.accountId?.() !== accountAtStart || !!fresh && !!sentAs && tokenAccount(fresh) !== sentAs;
       if (fresh && fresh !== token && !switched) {
         token = fresh;
         res = await send(token);
