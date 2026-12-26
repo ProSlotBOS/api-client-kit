@@ -390,11 +390,17 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
     // before a route runs, so a 401 means nothing was done.
     if (res.status === 401) {
       const fresh = await getToken({ forceRefresh: true });
-      if (fresh && fresh !== token) {
+      // Someone else may have signed in while this waited. Their sign-in must not
+      // carry the last person's request. One sent with no token has only its
+      // view to tell by.
+      const switched = !!fresh && (token
+        ? identity.startsWith('u:') && tokenIdentity(fresh) !== identity
+        : viewAs !== impersonateEmail);
+      if (fresh && fresh !== token && !switched) {
         token = fresh;
         res = await send(token);
       }
-      if (res.status === 401 && !signInLost && config.isSignedIn?.()) {
+      if (res.status === 401 && !switched && !signInLost && config.isSignedIn?.()) {
         signInLost = true;
         config.onSignInLost?.();
       }

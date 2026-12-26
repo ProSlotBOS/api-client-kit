@@ -123,3 +123,44 @@ test('firebaseTokenGetter: a failed token is fetched again forced; when that fai
     console.warn = realWarn;
   }
 });
+
+// A readable token for one user, built here so none is written down.
+const tokenFor = (uid, part) => ['h', btoa(JSON.stringify({ user_id: uid })), part].join('.');
+
+test('a refused request is not sent again as the next person to sign in', async () => {
+  const sent = [];
+  global.fetch = async (url, init) => { sent.push(init.headers); return respond(401, signedOut); };
+  let lost = 0;
+  const { getToken } = tokens(tokenFor('first', 'old'), tokenFor('second', 'new'));
+  const c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken, isSignedIn: () => true, onSignInLost: () => { lost += 1; } });
+  c.setImpersonationEmail('coach@example.com');
+  await assert.rejects(c.apiFetch('/api/league/games/g1', { method: 'PUT', body: '{}' }), /Unauthorized/);
+  assert.equal(sent.length, 1);
+  assert.equal(lost, 0, 'the person now signed in has not lost anything');
+});
+
+test('the same person with a renewed token is sent again', async () => {
+  const sent = [];
+  global.fetch = async (url, init) => { sent.push(init.headers); return sent.length === 1 ? respond(401, signedOut) : respond(200, { ok: true }); };
+  const { getToken } = tokens(tokenFor('first', 'old'), tokenFor('first', 'new'));
+  const c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken });
+  assert.deepEqual(await c.apiFetch('/api/users/me'), { ok: true });
+  assert.equal(sent.length, 2);
+});
+
+test('a request that went out with no token is dropped once the view it was for has ended', async () => {
+  const sent = [];
+  global.fetch = async (url, init) => { sent.push(init.headers); return respond(401, signedOut); };
+  let asks = 0;
+  let c;
+  const getToken = async () => {
+    asks += 1;
+    if (asks === 1) return null;
+    c.setImpersonationEmail(null);
+    return tokenFor('second', 'new');
+  };
+  c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken });
+  c.setImpersonationEmail('coach@example.com');
+  await assert.rejects(c.apiFetch('/api/users/me'), /Unauthorized/);
+  assert.equal(sent.length, 1);
+});

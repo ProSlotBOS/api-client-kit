@@ -158,11 +158,12 @@ function createApiClient(config) {
     let res = await send(token);
     if (res.status === 401) {
       const fresh = await getToken({ forceRefresh: true });
-      if (fresh && fresh !== token) {
+      const switched = !!fresh && (token ? identity.startsWith("u:") && tokenIdentity(fresh) !== identity : viewAs !== impersonateEmail);
+      if (fresh && fresh !== token && !switched) {
         token = fresh;
         res = await send(token);
       }
-      if (res.status === 401 && !signInLost && config.isSignedIn?.()) {
+      if (res.status === 401 && !switched && !signInLost && config.isSignedIn?.()) {
         signInLost = true;
         config.onSignInLost?.();
       }
