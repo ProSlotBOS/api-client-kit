@@ -235,6 +235,29 @@ test('a change of account while the token renews drops the request, and the new 
   }
 });
 
+test('a change of account while the resend is out does not tell the new person their sign-in was lost', async () => {
+  const { auth, getToken } = signIn(userWith('first'));
+  let sent = 0;
+  let lost = 0;
+  global.fetch = async () => { sent += 1; if (sent === 2) auth.currentUser = userWith('second'); return respond(401, signedOut); };
+  const c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken, isSignedIn: () => true, onSignInLost: () => { lost += 1; } });
+  await assert.rejects(c.apiFetch('/api/league/games/g1', { method: 'PUT', body: '{}' }), /Unauthorized/);
+  assert.deepEqual([sent, lost], [2, 0]);
+});
+
+test('a request made before anybody signed in is not sent as a person who has since left', async () => {
+  const { auth, getToken } = signIn(null);
+  let sent = 0;
+  global.fetch = async () => {
+    sent += 1;
+    auth.currentUser = userWith('first', async () => { auth.currentUser = userWith('second'); return tokenFor('first', 'new'); });
+    return respond(401, signedOut);
+  };
+  const c = createApiClient({ apiBase: 'https://api.test', orgId: 'org', getToken });
+  await assert.rejects(c.apiFetch('/api/league/games/g1', { method: 'PUT', body: '{}' }), /Unauthorized/);
+  assert.equal(sent, 1);
+});
+
 test('an account id with accented letters is read as written', async () => {
   const uid = 'jos\u00e9';
   const token = (part) => ['h', Buffer.from(JSON.stringify({ user_id: uid })).toString('base64url'), part].join('.');

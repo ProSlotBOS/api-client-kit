@@ -173,12 +173,16 @@ function createApiClient(config) {
     if (res.status === 401) {
       const fresh = await getToken({ forceRefresh: true });
       const sentAs = token && tokenAccount(token) || accountAtStart;
-      const switched = viewSeq !== viewSeqAtStart || !!accountAtStart && getToken.accountId?.() !== accountAtStart || !!fresh && !!sentAs && tokenAccount(fresh) !== sentAs;
-      if (fresh && fresh !== token && !switched) {
+      const freshAccount = fresh ? tokenAccount(fresh) : void 0;
+      const switched = () => {
+        const accountNow = getToken.accountId?.();
+        return viewSeq !== viewSeqAtStart || !!accountAtStart && accountNow !== accountAtStart || !!freshAccount && !!sentAs && freshAccount !== sentAs || !!freshAccount && accountNow !== void 0 && freshAccount !== accountNow;
+      };
+      if (fresh && fresh !== token && !switched()) {
         token = fresh;
         res = await send(token);
       }
-      if (res.status === 401 && !switched && !signInLost && config.isSignedIn?.()) {
+      if (res.status === 401 && !signInLost && !switched() && config.isSignedIn?.()) {
         signInLost = true;
         config.onSignInLost?.();
       }

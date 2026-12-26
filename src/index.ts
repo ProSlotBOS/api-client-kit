@@ -424,14 +424,20 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
       // no token goes by the account that was signed in when it was made; one
       // made before anybody was signed in belongs to no other person.
       const sentAs = (token && tokenAccount(token)) || accountAtStart;
-      const switched = viewSeq !== viewSeqAtStart
-        || (!!accountAtStart && getToken.accountId?.() !== accountAtStart)
-        || (!!fresh && !!sentAs && tokenAccount(fresh) !== sentAs);
-      if (fresh && fresh !== token && !switched) {
+      const freshAccount = fresh ? tokenAccount(fresh) : undefined;
+      const switched = () => {
+        const accountNow = getToken.accountId?.();
+        return viewSeq !== viewSeqAtStart
+          || (!!accountAtStart && accountNow !== accountAtStart)
+          || (!!freshAccount && !!sentAs && freshAccount !== sentAs)
+          || (!!freshAccount && accountNow !== undefined && freshAccount !== accountNow);
+      };
+      if (fresh && fresh !== token && !switched()) {
         token = fresh;
         res = await send(token);
       }
-      if (res.status === 401 && !switched && !signInLost && config.isSignedIn?.()) {
+      // Asked again: the account can also change while the resend is out.
+      if (res.status === 401 && !signInLost && !switched() && config.isSignedIn?.()) {
         signInLost = true;
         config.onSignInLost?.();
       }
