@@ -34,7 +34,7 @@ export interface ApiClientConfig {
    * request goes once more with the new token. A getter that ignores the
    * argument still works; firebaseTokenGetter honours it.
    */
-  getToken: (request?: TokenRequest) => Promise<string | null>;
+  getToken: TokenGetter;
   /**
    * True while the site shows someone as signed in (for Firebase:
    * `!!auth.currentUser`). It is what tells a sign-in that stopped working
@@ -56,8 +56,20 @@ export interface ApiClientConfig {
   mutationBypassWindowMs?: number;
 }
 
+/** Fetches the ID token, and may say whose it would be. */
+export interface TokenGetter {
+  (request?: TokenRequest): Promise<string | null>;
+  /**
+   * The signed-in account's id, null when nobody is, undefined when unknown.
+   * Known even when a token will not come, so a request sent without one is
+   * still never sent again as the next person to sign in.
+   */
+  accountId?: () => string | null | undefined;
+}
+
 /** The part of a Firebase user firebaseTokenGetter reads (`auth.currentUser`). */
 export interface IdTokenSource {
+  uid?: string;
   getIdToken(forceRefresh?: boolean): Promise<string>;
 }
 
@@ -78,8 +90,8 @@ export interface IdTokenSource {
  */
 export function firebaseTokenGetter(
   currentUser: () => IdTokenSource | null | undefined,
-): (request?: TokenRequest) => Promise<string | null> {
-  return async (request) => {
+): TokenGetter {
+  const getToken: TokenGetter = async (request) => {
     const user = currentUser();
     if (!user) return null;
     try {
@@ -94,6 +106,11 @@ export function firebaseTokenGetter(
       }
     }
   };
+  getToken.accountId = () => {
+    const user = currentUser();
+    return user ? user.uid : null;
+  };
+  return getToken;
 }
 
 export interface ApiClient {
@@ -236,18 +253,25 @@ const RELATED_WRITES: Record<string, string[]> = {
  */
 function tokenIdentity(token: string | null): string {
   if (!token) return 'anon';
+  const uid = tokenAccount(token);
+  return uid ? `u:${uid}` : `t:${token}`;
+}
+
+/** The user id a Firebase token names, or undefined when it cannot be read. */
+function tokenAccount(token: string): string | undefined {
   try {
     const part = token.split('.')[1];
     if (part) {
       const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
-      const claims = JSON.parse(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4))) as { user_id?: unknown; sub?: unknown };
+      const bytes = Uint8Array.from(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)), (c) => c.charCodeAt(0));
+      const claims = JSON.parse(new TextDecoder().decode(bytes)) as { user_id?: unknown; sub?: unknown };
       const uid = claims.user_id ?? claims.sub;
-      if (typeof uid === 'string' && uid) return `u:${uid}`;
+      if (typeof uid === 'string' && uid) return uid;
     }
   } catch {
-    // not a JWT: fall through to the token itself
+    // not a JWT
   }
-  return `t:${token}`;
+  return undefined;
 }
 
 /** Caller-supplied headers that can change the answer (a view-as session, say), in a stable order. */
@@ -269,6 +293,8 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
   const cache = new Map<string, CacheEntry>();
   const recentMutations = new Map<string, number>();
   let impersonateEmail: string | null = null;
+  // Counts changes of view, so leaving one and coming back is still a change.
+  let viewSeq = 0;
   let signInLost = false;
   // Which signed-in identity the cache currently holds answers for.
   let cachedIdentity: string | null = null;
@@ -321,6 +347,7 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
     const next = email ? email.toLowerCase() : null;
     if (next === impersonateEmail) return;
     impersonateEmail = next;
+    viewSeq++;
     // Responses are cached by identity too; entries fetched as one
     // identity must never be served to another.
     cache.clear();
@@ -331,6 +358,8 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
     // Held for the whole request: the view may change while it waits, and its
     // answer belongs to the view that asked, not the one on screen when it lands.
     const viewAs = impersonateEmail;
+    const viewSeqAtStart = viewSeq;
+    const accountAtStart = getToken.accountId?.();
 
     // Fetched before the cache check, not just before the network call —
     // a response fetched while signed out must never be handed back after
@@ -390,11 +419,25 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
     // before a route runs, so a 401 means nothing was done.
     if (res.status === 401) {
       const fresh = await getToken({ forceRefresh: true });
-      if (fresh && fresh !== token) {
+      // Someone else may have signed in while this waited, or the view it was
+      // for may have ended. Neither may carry the earlier request. One sent with
+      // no token goes by the account that was signed in when it was made; one
+      // made before anybody was signed in belongs to no other person.
+      const sentAs = (token && tokenAccount(token)) || accountAtStart;
+      const freshAccount = fresh ? tokenAccount(fresh) : undefined;
+      const switched = () => {
+        const accountNow = getToken.accountId?.();
+        return viewSeq !== viewSeqAtStart
+          || (!!accountAtStart && accountNow !== accountAtStart)
+          || (!!freshAccount && !!sentAs && freshAccount !== sentAs)
+          || (!!freshAccount && accountNow !== undefined && freshAccount !== accountNow);
+      };
+      if (fresh && fresh !== token && !switched()) {
         token = fresh;
         res = await send(token);
       }
-      if (res.status === 401 && !signInLost && config.isSignedIn?.()) {
+      // Asked again: the account can also change while the resend is out.
+      if (res.status === 401 && !signInLost && !switched() && config.isSignedIn?.()) {
         signInLost = true;
         config.onSignInLost?.();
       }
