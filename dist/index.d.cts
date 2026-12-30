@@ -1,4 +1,26 @@
 /**
+ * Several small signed-in reads in one request.
+ *
+ * A page that shows five coaches' week asked for each coach and each day on its own: 35 requests for one screen. The API
+ * answers up to 20 such reads together (GET /api/reads?get=<path>&get=<path>), each exactly as its own route answers
+ * this caller. createReadCombiner gives a `fetch` that waits a moment, sends what was asked for in that moment together,
+ * and hands every caller its own Response, so nothing else in a client changes.
+ *
+ * Whatever cannot be combined goes out as it always did: a visitor's read, a write, a school's view-as session, a read
+ * with its own abort signal, a path not on the list, one read alone. So does every read of a combined request that
+ * failed as a whole.
+ */
+interface ReadCombinerConfig {
+    /** Base URL of the API, as the URLs passed in begin. Read on each call, for a client configured after it is made. */
+    apiBase: () => string;
+    /** How long to wait for more reads, in ms. Default 20. */
+    waitMs?: number;
+}
+/** True when the API would answer this path (query included) as part of a combined read. */
+declare function isCombinableRead(path: string): boolean;
+declare function createReadCombiner(config: ReadCombinerConfig): (url: string, init?: RequestInit) => Promise<Response>;
+
+/**
  * @proslotbosllc/api-client-kit
  *
  * A cached, org-scoped fetch client for talking to proslot-api from a
@@ -16,6 +38,7 @@
  * refresh reset the in-memory cache. Each entry now remembers its own path
  * (CacheEntry.path), so eviction never has to parse a key.
  */
+
 /** What apiFetch asks getToken for. */
 interface TokenRequest {
     /** A new token from Firebase rather than the one it holds: the API refused the request as signed out. */
@@ -52,6 +75,19 @@ interface ApiClientConfig {
     cacheTtlMs?: number;
     /** How long GETs bypass the cache after a matching-prefix mutation. Default 30s. */
     mutationBypassWindowMs?: number;
+    /**
+     * Ask for fewer things twice, and for small things together. Off unless set.
+     *   - A signed-in GET already on its way is shared by everyone who asks for the same thing before it lands.
+     *   - The small reads a page repeats per team, coach, day or child go to the API together (see createReadCombiner).
+     */
+    combineReads?: boolean;
+    /**
+     * Leave `cache: 'no-store'` off signed-in requests. Off unless set. The option makes a browser ignore the CORS preflight
+     * it already holds, so every read costs two requests. It is safe to leave off because the API itself marks every
+     * signed-in answer `private, no-store` and varies its answers on who is asking. Only for an API that does: against an
+     * older one (before 31 December 2026) a read after a save could come from the browser's own stored copy.
+     */
+    trustApiCacheHeaders?: boolean;
 }
 /** Fetches the ID token, and may say whose it would be. */
 interface TokenGetter {
@@ -157,4 +193,4 @@ declare function isApiRefusal(err: unknown): err is ApiRefusal;
 declare function logApiFailure(context: string, err: unknown): string | null;
 declare function createApiClient(config: ApiClientConfig): ApiClient;
 
-export { type ApiClient, type ApiClientConfig, ApiRefusal, type IdTokenSource, type TokenGetter, type TokenRequest, createApiClient, firebaseTokenGetter, isApiRefusal, logApiFailure };
+export { type ApiClient, type ApiClientConfig, ApiRefusal, type IdTokenSource, type ReadCombinerConfig, type TokenGetter, type TokenRequest, createApiClient, createReadCombiner, firebaseTokenGetter, isApiRefusal, isCombinableRead, logApiFailure };

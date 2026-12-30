@@ -22,11 +22,94 @@ var src_exports = {};
 __export(src_exports, {
   ApiRefusal: () => ApiRefusal,
   createApiClient: () => createApiClient,
+  createReadCombiner: () => createReadCombiner,
   firebaseTokenGetter: () => firebaseTokenGetter,
   isApiRefusal: () => isApiRefusal,
+  isCombinableRead: () => isCombinableRead,
   logApiFailure: () => logApiFailure
 });
 module.exports = __toCommonJS(src_exports);
+
+// src/combineReads.ts
+var MAX_READS = 20;
+var MAX_URL = 6e3;
+var MAX_PATH = 400;
+var ID = "[A-Za-z0-9_-]{1,128}";
+var COMBINABLE = [
+  "/api/schedules/availability/trainers(/days)?",
+  `/api/teams/${ID}/(roster|schedule)`,
+  `/api/tryouts/${ID}/registrations`,
+  `/api/education/os/students/${ID}/record`,
+  "/api/(spaces|class-types|membership-plans|trainers)/order"
+].map((p) => new RegExp(`^${p}$`));
+function isCombinableRead(path) {
+  if (path.length > MAX_PATH || !/^\/api\/[\x21-\x7e]*$/.test(path) || /[\\#]/.test(path)) return false;
+  const [pathname, ...rest] = path.split("?");
+  return rest.length <= 1 && COMBINABLE.some((re) => re.test(pathname));
+}
+function createReadCombiner(config) {
+  const groups = /* @__PURE__ */ new Map();
+  const refusedFor = /* @__PURE__ */ new Set();
+  async function send(key, base, reads) {
+    const alone = (r) => r.resolve(fetch(r.url, r.init));
+    if (reads.length === 1) return alone(reads[0]);
+    let results = null;
+    try {
+      const res = await fetch(`${base}/api/reads?${reads.map((r) => `get=${encodeURIComponent(r.path)}`).join("&")}`, reads[0].init);
+      if (res.ok) {
+        const body = await res.json();
+        if (Array.isArray(body?.results) && body.results.length === reads.length) results = body.results;
+      } else if ([400, 403, 404].includes(res.status)) refusedFor.add(key);
+    } catch {
+    }
+    reads.forEach((r, i) => {
+      const got = results?.[i];
+      if (!got || got.path !== r.path || typeof got.status !== "number" || got.status < 200 || got.status > 599 || got.status === 502 || got.status === 504) return alone(r);
+      const empty = got.status === 204 || got.status === 205 || got.status === 304;
+      r.resolve(new Response(empty ? null : JSON.stringify(got.body ?? null), { status: got.status, headers: { "Content-Type": "application/json" } }));
+    });
+  }
+  function flush(key, base) {
+    const waiting = groups.get(key) ?? [];
+    groups.delete(key);
+    let batch = [];
+    let length = 0;
+    for (const read of waiting) {
+      const size = encodeURIComponent(read.path).length + 5;
+      if (batch.length === MAX_READS || batch.length > 0 && length + size > MAX_URL) {
+        void send(key, base, batch);
+        batch = [];
+        length = 0;
+      }
+      batch.push(read);
+      length += size;
+    }
+    if (batch.length > 0) void send(key, base, batch);
+  }
+  return (url, init = {}) => {
+    const base = config.apiBase();
+    const headers = new Headers(init.headers);
+    const path = url.startsWith(`${base}/`) ? url.slice(base.length) : "";
+    if (init.method && init.method !== "GET" || init.body || init.signal || !headers.has("authorization") || headers.has("x-view-as-session") || !isCombinableRead(path)) return fetch(url, init);
+    const sent = [];
+    headers.forEach((value, name) => {
+      if (name !== "content-type") sent.push(`${name}:${value}`);
+    });
+    const key = JSON.stringify([base, init.cache ?? "", sent.sort()]);
+    if (refusedFor.has(key)) return fetch(url, init);
+    return new Promise((resolve) => {
+      const group = groups.get(key);
+      const read = { url, path, init, resolve };
+      if (group) group.push(read);
+      else {
+        groups.set(key, [read]);
+        setTimeout(() => flush(key, base), config.waitMs ?? 20);
+      }
+    });
+  };
+}
+
+// src/index.ts
 function firebaseTokenGetter(currentUser) {
   const getToken = async (request) => {
     const user = currentUser();
@@ -122,6 +205,8 @@ function createApiClient(config) {
   const { apiBase, orgId, getToken } = config;
   const CACHE_TTL = config.cacheTtlMs ?? 5 * 60 * 1e3;
   const MUTATION_BYPASS_WINDOW = config.mutationBypassWindowMs ?? 3e4;
+  const fetchRead = config.combineReads ? createReadCombiner({ apiBase: () => apiBase }) : (url, init) => fetch(url, init);
+  const onItsWay = /* @__PURE__ */ new Map();
   const cache = /* @__PURE__ */ new Map();
   const recentMutations = /* @__PURE__ */ new Map();
   let impersonateEmail = null;
@@ -163,7 +248,22 @@ function createApiClient(config) {
     viewSeq++;
     cache.clear();
   }
-  async function apiFetch(path, options) {
+  function apiFetch(path, options) {
+    const account = getToken.accountId?.();
+    const plainGet = (!options?.method || options.method === "GET") && !options?.body && !options?.signal && !options?.cache;
+    if (!config.combineReads || !plainGet || !account) return request(path, options);
+    const key = JSON.stringify([account, viewSeq, evictionSeq, headerSignature(options?.headers), path]);
+    const same = onItsWay.get(key);
+    if (same) return same;
+    const mine = request(path, options);
+    onItsWay.set(key, mine);
+    const done = () => {
+      onItsWay.delete(key);
+    };
+    mine.then(done, done);
+    return mine;
+  }
+  async function request(path, options) {
     const isGet = !options?.method || options.method === "GET";
     const viewAs = impersonateEmail;
     const viewSeqAtStart = viewSeq;
@@ -186,8 +286,8 @@ function createApiClient(config) {
     }
     const separator = path.includes("?") ? "&" : "?";
     const fetchPath = `${path}${separator}organizationId=${orgId}`;
-    const send = (bearer) => fetch(`${apiBase}${fetchPath}`, {
-      ...bearer ? { cache: "no-store" } : {},
+    const send = (bearer) => fetchRead(`${apiBase}${fetchPath}`, {
+      ...bearer && !config.trustApiCacheHeaders ? { cache: "no-store" } : {},
       ...options,
       headers: {
         "Content-Type": "application/json",
@@ -259,8 +359,10 @@ function createApiClient(config) {
 0 && (module.exports = {
   ApiRefusal,
   createApiClient,
+  createReadCombiner,
   firebaseTokenGetter,
   isApiRefusal,
+  isCombinableRead,
   logApiFailure
 });
 //# sourceMappingURL=index.cjs.map

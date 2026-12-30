@@ -17,6 +17,11 @@
  * (CacheEntry.path), so eviction never has to parse a key.
  */
 
+import { createReadCombiner } from './combineReads';
+
+export { createReadCombiner, isCombinableRead } from './combineReads';
+export type { ReadCombinerConfig } from './combineReads';
+
 /** What apiFetch asks getToken for. */
 export interface TokenRequest {
   /** A new token from Firebase rather than the one it holds: the API refused the request as signed out. */
@@ -54,6 +59,19 @@ export interface ApiClientConfig {
   cacheTtlMs?: number;
   /** How long GETs bypass the cache after a matching-prefix mutation. Default 30s. */
   mutationBypassWindowMs?: number;
+  /**
+   * Ask for fewer things twice, and for small things together. Off unless set.
+   *   - A signed-in GET already on its way is shared by everyone who asks for the same thing before it lands.
+   *   - The small reads a page repeats per team, coach, day or child go to the API together (see createReadCombiner).
+   */
+  combineReads?: boolean;
+  /**
+   * Leave `cache: 'no-store'` off signed-in requests. Off unless set. The option makes a browser ignore the CORS preflight
+   * it already holds, so every read costs two requests. It is safe to leave off because the API itself marks every
+   * signed-in answer `private, no-store` and varies its answers on who is asking. Only for an API that does: against an
+   * older one (before 31 December 2026) a read after a save could come from the browser's own stored copy.
+   */
+  trustApiCacheHeaders?: boolean;
 }
 
 /** Fetches the ID token, and may say whose it would be. */
@@ -290,6 +308,10 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
   const CACHE_TTL = config.cacheTtlMs ?? 5 * 60 * 1000;
   const MUTATION_BYPASS_WINDOW = config.mutationBypassWindowMs ?? 30_000;
 
+  const fetchRead = config.combineReads ? createReadCombiner({ apiBase: () => apiBase }) : (url: string, init?: RequestInit) => fetch(url, init);
+  /** Signed-in GETs on their way, by who asked, how and for what. */
+  const onItsWay = new Map<string, Promise<unknown>>();
+
   const cache = new Map<string, CacheEntry>();
   const recentMutations = new Map<string, number>();
   let impersonateEmail: string | null = null;
@@ -353,7 +375,23 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
     cache.clear();
   }
 
-  async function apiFetch<T = any>(path: string, options?: RequestInit): Promise<T> {
+  function apiFetch<T = any>(path: string, options?: RequestInit): Promise<T> {
+    const account = getToken.accountId?.();
+    const plainGet = (!options?.method || options.method === 'GET') && !options?.body && !options?.signal && !options?.cache;
+    if (!config.combineReads || !plainGet || !account) return request<T>(path, options);
+    // evictionSeq: a read that left before a save is never handed to someone who asks after it. viewSeq: nor one made in
+    // another view.
+    const key = JSON.stringify([account, viewSeq, evictionSeq, headerSignature(options?.headers), path]);
+    const same = onItsWay.get(key);
+    if (same) return same as Promise<T>;
+    const mine = request<T>(path, options);
+    onItsWay.set(key, mine);
+    const done = () => { onItsWay.delete(key); };
+    mine.then(done, done);
+    return mine;
+  }
+
+  async function request<T = any>(path: string, options?: RequestInit): Promise<T> {
     const isGet = !options?.method || options.method === 'GET';
     // Held for the whole request: the view may change while it waits, and its
     // answer belongs to the view that asked, not the one on screen when it lands.
@@ -397,9 +435,10 @@ export function createApiClient(config: ApiClientConfig): ApiClient {
     // that body to the signed-in request for the same URL a moment later,
     // revalidating in the background, so an admin page could hold the public
     // version of a list. The API now varies
-    // its answers on Authorization too; this keeps every site safe regardless.
-    const send = (bearer: string | null) => fetch(`${apiBase}${fetchPath}`, {
-      ...(bearer ? { cache: 'no-store' as RequestCache } : {}),
+    // its answers on Authorization too; this keeps every site safe regardless,
+    // until a site turns on trustApiCacheHeaders.
+    const send = (bearer: string | null) => fetchRead(`${apiBase}${fetchPath}`, {
+      ...(bearer && !config.trustApiCacheHeaders ? { cache: 'no-store' as RequestCache } : {}),
       ...options,
       headers: {
         'Content-Type': 'application/json',

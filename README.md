@@ -154,6 +154,22 @@ Now:
   mount its `SignInLostNotice`, which asks the person to sign in again. A
   visitor who never signed in is never told anything.
 
+## Fewer requests
+
+Both are off until a site sets them in `createApiClient`.
+
+- `combineReads: true`. A signed-in GET that is already on its way is shared by
+  everyone who asks for the same thing before it lands. The small reads a page
+  repeats per team, coach, day or child go out together as one
+  `GET /api/reads`, each answered exactly as its own route answers. Anything
+  that can't be combined, and everything in a combined request that failed, is
+  asked for by itself as before. A client with its own `fetch` calls can use
+  `createReadCombiner` directly.
+- `trustApiCacheHeaders: true`. Leaves `cache: 'no-store'` off signed-in
+  requests. That option makes a browser ask permission (an OPTIONS request)
+  before every read. The API marks every signed-in answer
+  `private, no-store` itself, so the browser still never keeps one.
+
 ## Developing
 
 ```bash
