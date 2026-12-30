@@ -84,7 +84,8 @@ interface ApiClientConfig {
     /**
      * Leave `cache: 'no-store'` off signed-in requests. Off unless set. The option makes a browser ignore the CORS preflight
      * it already holds, so every read costs two requests. It is safe to leave off because the API itself marks every
-     * signed-in answer `private, no-store` and varies its answers on who is asking (proslot-api, January 2027).
+     * signed-in answer `private, no-store` and varies its answers on who is asking. Only for an API that does: against an
+     * older one (before 31 December 2026) a read after a save could come from the browser's own stored copy.
      */
     trustApiCacheHeaders?: boolean;
 }
